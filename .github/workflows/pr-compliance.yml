@@ -32,7 +32,25 @@ jobs:
               additions: f.additions,
               deletions: f.deletions
             }));
-            
+
+            // Evaluated here so that patches never have to be passed to later steps via env (ARG_MAX limits)
+            const isDocListOnly = filesData.length > 0 &&
+              filesData.every(f => ['REFERENCES.md', 'SOLUTIONS.md'].includes(f.filename)) &&
+              filesData.every(f => {
+                if (f.deletions > 0 || f.additions === 0 || !f.patch) return false;
+                const addedLines = f.patch.replace(/\r/g, '').split('\n')
+                  .filter(line => line.startsWith('+') && !line.startsWith('+++'))
+                  .map(line => line.slice(1));
+                if (addedLines.length === 0) return false;
+                const firstNonEmpty = addedLines.find(line => line.trim() !== '');
+                if (!firstNonEmpty || !/^\s*(?:[*+-]|\d+\.)\s+/.test(firstNonEmpty)) return false;
+                return addedLines.every(line =>
+                  /^\s*(?:[*+-]|\d+\.)\s+/.test(line) ||
+                  /^\s+\S/.test(line) ||
+                  /^\s*$/.test(line)
+                );
+              });
+
             // Fetch commits for DCO check
             const { data: commitsData } = await github.rest.pulls.listCommits({
               owner: context.repo.owner,
@@ -45,9 +63,16 @@ jobs:
               }
             }));
             
+            // Cap the body so PR_JSON stays well below the 128 KiB per-env-var limit (MAX_ARG_STRLEN) in later steps.
+            // Measured on the JSON-encoded form, as escaping can inflate the size by up to 6x.
+            let body = pr.body || '';
+            while (Buffer.byteLength(JSON.stringify(body)) > 64000) {
+              body = body.slice(0, Math.floor(body.length * 0.9));
+            }
+
             const filteredPr = {
               number: pr.number,
-              body: pr.body,
+              body: body,
               title: pr.title,
               base: { ref: pr.base.ref },
               user: { login: pr.user.login }
@@ -57,6 +82,7 @@ jobs:
             core.setOutput('author', author);
             core.setOutput('files', JSON.stringify(files));
             core.setOutput('commits', JSON.stringify(commits));
+            core.setOutput('doc_list_only', isDocListOnly ? 'true' : 'false');
             console.log(`Initialized PR information for #${pr.number} by ${author}.`);
 
       - name: "Check Org Membership"
@@ -86,11 +112,14 @@ jobs:
         with:
           script: |
             const pr = JSON.parse(process.env.PR_JSON);
-            const wrongBranch = pr.base.ref === 'master';
+            const isDocListOnly = process.env.DOC_LIST_ONLY === 'true';
+
+            const wrongBranch = pr.base.ref === 'master' && !isDocListOnly;
             core.setOutput('violation', wrongBranch ? 'true' : 'false');
             console.log(`Target branch check: ${wrongBranch ? '❌ FAILED' : '✅ PASSED'}`);
         env:
           PR_JSON: ${{ steps.init.outputs.pr }}
+          DOC_LIST_ONLY: ${{ steps.init.outputs.doc_list_only }}
 
       - name: "Check AI Tool Disclosure"
         if: steps.membership.outputs.is_member == 'false'
@@ -100,8 +129,8 @@ jobs:
           script: |
             const pr = JSON.parse(process.env.PR_JSON);
             const prBody = pr.body || '';
-            const aiNoContent = prBody.includes('[x] My contribution does not include any AI-generated content');
-            const aiWithContent = prBody.includes('[x] My contribution includes AI-generated content, as disclosed below');
+            const aiNoContent = /\[[xX]\]\s*My contribution does not include (any )?AI-generated content/i.test(prBody);
+            const aiWithContent = /\[[xX]\]\s*My contribution includes AI-generated content/i.test(prBody);
             const aiMissing = !aiNoContent && !aiWithContent;
             core.setOutput('violation', aiMissing ? 'true' : 'false');
             console.log(`AI disclosure check: ${aiMissing ? '❌ FAILED' : '✅ PASSED'}`);
@@ -116,7 +145,7 @@ jobs:
           script: |
             const pr = JSON.parse(process.env.PR_JSON);
             const prBody = pr.body || '';
-            const affirmationMissing = !prBody.includes('[x] My code follows the [CONTRIBUTING.md]');
+            const affirmationMissing = !/\[[xX]\]\s*My code follows the \[?CONTRIBUTING\.md\]?/i.test(prBody);
             core.setOutput('violation', affirmationMissing ? 'true' : 'false');
             console.log(`Affirmation check: ${affirmationMissing ? '❌ FAILED' : '✅ PASSED'}`);
         env:
@@ -164,23 +193,27 @@ jobs:
             const prBody = pr.body || '';
             
             let spamScore = 0;
-            
-            const sastDastTools = /semgrep|snyk|sonar|fortify|checkmarx|veracode|trivy|grype|zap|burp/i;
-            if (sastDastTools.test(title)) {
-              spamScore += 25;
-              console.log(`+25 Score (SAST/DAST tool name in title: "${title}") - Current: ${spamScore}`);
-            }
-            if (sastDastTools.test(body)) {
-              spamScore += 25;
-              console.log(`+25 Score (SAST/DAST tool name in body) - Current: ${spamScore}`);
-            }
-            if (commits.some(c => sastDastTools.test(c.commit.message))) {
-              spamScore += 25;
-              console.log(`+25 Score (SAST/DAST tool name in commit messages) - Current: ${spamScore}`);
-            }
-            if (files.some(f => sastDastTools.test(f.filename))) {
-              spamScore += 25;
-              console.log(`+25 Score (SAST/DAST tool name in filenames) - Current: ${spamScore}`);
+
+            const isDocListOnly = process.env.DOC_LIST_ONLY === 'true';
+
+            if (!isDocListOnly) {
+              const sastDastTools = /semgrep|snyk|sonar|fortify|checkmarx|veracode|trivy|grype|zap|burp/i;
+              if (sastDastTools.test(title)) {
+                spamScore += 25;
+                console.log(`+25 Score (SAST/DAST tool name in title: "${title}") - Current: ${spamScore}`);
+              }
+              if (sastDastTools.test(body)) {
+                spamScore += 25;
+                console.log(`+25 Score (SAST/DAST tool name in body) - Current: ${spamScore}`);
+              }
+              if (commits.some(c => sastDastTools.test(c.commit.message))) {
+                spamScore += 25;
+                console.log(`+25 Score (SAST/DAST tool name in commit messages) - Current: ${spamScore}`);
+              }
+              if (files.some(f => sastDastTools.test(f.filename))) {
+                spamScore += 25;
+                console.log(`+25 Score (SAST/DAST tool name in filenames) - Current: ${spamScore}`);
+              }
             }
             
             if (title.length <= 5 || /^(update|fix|patch|docs|hi|hello|test|bug fix|typo|lab|homework|fixes|problem)$/i.test(title)) {
@@ -191,7 +224,8 @@ jobs:
               spamScore += 20;
               console.log(`+20 Score (Low quality body: "${body}") - Current: ${spamScore}`);
             }
-            if (body.includes('<!-- ✍️-->') || /### description\s+a clear and concise summary/i.test(body)) {
+            const bodyWithoutComments = prBody.replace(/<!--[\s\S]*?-->/g, '');
+            if (/a clear and concise summary/i.test(bodyWithoutComments)) {
               spamScore += 40;
               console.log(`+40 Score (Default template instructions not removed) - Current: ${spamScore}`);
             }
@@ -243,7 +277,8 @@ jobs:
               spamScore += 20;
               console.log(`+20 Score (Trivial README.md change) - Current: ${spamScore}`);
             }
-            if (files.length <= 2 && maintainerFileCount === 0) {
+            
+            if (files.length <= 2 && maintainerFileCount === 0 && !isDocListOnly) {
               const totalChanges = files.reduce((sum, f) => sum + f.additions + f.deletions, 0);
               if (totalChanges < 5) {
                 spamScore += 30;
@@ -289,6 +324,7 @@ jobs:
           PR_JSON: ${{ steps.init.outputs.pr }}
           FILES_JSON: ${{ steps.init.outputs.files }}
           COMMITS_JSON: ${{ steps.init.outputs.commits }}
+          DOC_LIST_ONLY: ${{ steps.init.outputs.doc_list_only }}
           BRANCH_VIOLATION: ${{ steps.branch.outputs.violation }}
           AI_VIOLATION: ${{ steps.ai.outputs.violation }}
           AFFIRMATION_VIOLATION: ${{ steps.affirmation.outputs.violation }}
